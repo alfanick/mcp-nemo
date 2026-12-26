@@ -1,0 +1,108 @@
+name: CI and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 6 * * 2'
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.10.1'
+      - name: Scan history for secrets
+        run: |
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scan.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scan.tgz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/scan.tgz" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --redact --no-banner .
+      - name: Verify lock, style and types
+        run: |
+          uv sync --locked --python 3.12
+          uv run --frozen ruff format --check .
+          uv run --frozen ruff check .
+          uv run --frozen mypy src tests
+      - name: Run isolated tests and MCP smoke checks
+        run: |
+          uv run --frozen pytest -q
+          uv run --frozen mcp-nemo --self-test
+          if test -f scripts/update; then
+            uv run --frozen python -m unittest discover -s scripts
+            uv run --frozen ruff check scripts/update
+            uv run --frozen ruff format --check scripts/update
+          fi
+          uv build --no-sources
+
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
+        if: github.event_name == 'pull_request'
+        with:
+          fail-on-severity: high
+
+  codeql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: python
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [check, codeql]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.10.1'
+      - name: Check release tag and package committed source
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "v$version"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test -x scripts/update
+          mkdir out
+          base="mcp-nemo-$GITHUB_REF_NAME"
+          git archive --format=tar.gz --prefix="$base/" -o "out/$base.tar.gz" HEAD
+          uv export --frozen --no-dev --format cyclonedx1.5 -o out/sbom.cdx.json >/dev/null
+          cd out
+          sha256sum "$base.tar.gz" sbom.cdx.json > SHA256SUMS
+          uvx --from sigstore==4.2.0 sigstore sign --bundle "$base.tar.gz.sigstore.json" "$base.tar.gz"
+          uvx --from sigstore==4.2.0 sigstore verify identity --bundle "$base.tar.gz.sigstore.json" --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/ci.yml@$GITHUB_REF" --cert-oidc-issuer https://token.actions.githubusercontent.com "$base.tar.gz"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'out/*'
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "mcp-nemo $GITHUB_REF_NAME" out/*

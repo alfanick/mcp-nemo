@@ -1,0 +1,10 @@
+# Use absolute directories. ~ and environment variables expand in this file.
+# Add "/media/$USER" or "$XDG_RUNTIME_DIR/gvfs" only if you trust all mounts there.
+roots = ["~/Pictures", "~/Documents", "~/Downloads"]
+
+# Writes are disabled by default. To allow mutations for a single folder, try
+# write_roots = ["~/Pictures/Exports"]
+write_roots = []
+
+# Valid range: 15 to 3600 seconds. A new selection replaces the previous one.
+selection_ttl_seconds = 300
