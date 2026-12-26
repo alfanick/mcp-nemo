@@ -34,21 +34,23 @@ jobs:
           uv run --frozen ruff format --check .
           uv run --frozen ruff check .
           uv run --frozen mypy src tests
+      - name: Install the Nemo menu introspection bindings
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-gi gir1.2-nemo-3.0
       - name: Run isolated tests and MCP smoke checks
         run: |
           uv run --frozen pytest -q
           uv run --frozen mcp-nemo --self-test
-          if test -f scripts/update; then
-            uv run --frozen python -m unittest discover -s scripts
-            uv run --frozen ruff check scripts/update
-            uv run --frozen ruff format --check scripts/update
-          fi
+          uv run --frozen python -m unittest discover -s scripts
+          uv run --frozen ruff check scripts/update
+          uv run --frozen ruff format --check scripts/update
           uv build --no-sources
 
-      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec
-        if: github.event_name == 'pull_request'
-        with:
-          fail-on-severity: high
+      - name: Audit locked runtime dependencies
+        run: |
+          uv export --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/requirements.txt" >/dev/null
+          uvx --from pip-audit==2.10.0 pip-audit --disable-pip --no-deps --require-hashes -r "$RUNNER_TEMP/requirements.txt" --progress-spinner off
 
   codeql:
     runs-on: ubuntu-24.04

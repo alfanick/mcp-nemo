@@ -84,3 +84,13 @@ To remove the integration, disconnect the client and remove the installed `mcp_n
 ## License
 
 [MIT](LICENSE)
+
+## Releases
+
+The [deployment guide](DEPLOY.md) covers GitHub Actions releases, signature
+verification, optional six-hour updates and rollback. Pull requests and tags
+run the locked test suite, type checks, dependency audit, secret scan and CodeQL.
+
+On a fresh installation from the signed release, run
+`~/.local/share/mcp-nemo/current/scripts/install-desktop` to link the extension
+to the active version. Nemo loads extension changes at its next start.

@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Install a verified release and restart only its MCPProxy upstream."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+NAME = "mcp-nemo"
+UPSTREAM = NAME.removeprefix("mcp-")
+REPO = f"alfanick/{NAME}"
+ROOT = Path.home() / ".local/share" / NAME
+RELEASES = ROOT / "releases"
+CURRENT = ROOT / "current"
+BIN = Path.home() / ".local/bin"
+JS = Path.home() / ".mcpproxy/scripts/incident-brief.js"
+UNITS = Path.home() / ".config/systemd/user"
+PART = r"(?:0|[1-9][0-9]{0,8})"
+VERSION = re.compile(rf"v{PART}\.{PART}\.{PART}")
+MAX_ARCHIVE = 64 * 1024 * 1024
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def version(tag):
+    require(isinstance(tag, str) and VERSION.fullmatch(tag), "Expected a stable vX.Y.Z release")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def run(*args, timeout=90, stdin=None, cwd=None):
+    result = subprocess.run(
+        list(map(str, args)),
+        input=stdin or "",
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=cwd,
+        check=False,
+    )
+    # CLI errors can contain private MCP server commands, headers and environment variables.
+    require(
+        result.returncode == 0,
+        f"{args[0]} {args[1] if len(args) > 1 else 'stdio'} failed (exit {result.returncode})",
+    )
+    return result.stdout
+
+
+def download(url, limit):
+    request = urllib.request.Request(url, headers={"User-Agent": f"{NAME}-updater"})
+    with urllib.request.urlopen(request, timeout=40) as response:
+        require(response.geturl().startswith("https://"), "Non-HTTPS download refused")
+        data = response.read(limit + 1)
+    require(0 < len(data) <= limit, "Empty or oversized release asset")
+    return data
+
+
+def latest():
+    info = json.loads(download(f"https://api.github.com/repos/{REPO}/releases/latest", 2**20))
+    require(info.get("draft") is False and info.get("prerelease") is False, "Unstable release")
+    version(info.get("tag_name"))
+    return info["tag_name"]
+
+
+def verify(tag, stage):
+    version(tag)
+    prefix = f"https://github.com/{REPO}/releases/download/{tag}/"
+    filename = f"{NAME}-{tag}.tar.gz"
+    archive = stage / filename
+    bundle = stage / (filename + ".sigstore.json")
+    archive.write_bytes(download(prefix + filename, MAX_ARCHIVE))
+    bundle.write_bytes(download(prefix + bundle.name, 2**20))
+    sums = download(prefix + "SHA256SUMS", 2**20).decode().splitlines()
+    pattern = re.compile(r"([0-9a-fA-F]{64})\s+\*?(?:\./)?" + re.escape(filename))
+    checks = [m[1].lower() for line in sums if (m := pattern.fullmatch(line))]
+    require(checks == [hashlib.sha256(archive.read_bytes()).hexdigest()], "Invalid SHA256SUMS")
+    run(
+        "uvx",
+        "--from",
+        "sigstore==4.2.0",
+        "sigstore",
+        "verify",
+        "identity",
+        "--bundle",
+        bundle,
+        "--cert-identity",
+        f"https://github.com/{REPO}/.github/workflows/ci.yml@refs/tags/{tag}",
+        "--cert-oidc-issuer",
+        "https://token.actions.githubusercontent.com",
+        archive,
+        timeout=300,
+    )
+    return archive
+
+
+def extract(archive, stage, tag):
+    prefix = f"{NAME}-{tag}"
+    seen = set()
+    size = 0
+    with tarfile.open(archive, "r:gz") as source:
+        for entry in source:
+            path = Path(entry.name)
+            require(
+                path.parts
+                and path.parts[0] == prefix
+                and ".." not in path.parts
+                and (entry.isfile() or entry.isdir())
+                and path not in seen
+                and ".venv" not in path.parts,
+                "Unexpected release archive entry",
+            )
+            seen.add(path)
+            size += entry.size
+            require(size <= 4 * MAX_ARCHIVE and len(seen) <= 10000, "Oversized archive")
+            source.extract(entry, stage, filter="data")
+    project = stage / prefix
+    meta = tomllib.loads((project / "pyproject.toml").read_text())["project"]
+    require(meta["name"] == NAME and "v" + meta["version"] == tag, "Project identity mismatch")
+    require((project / "uv.lock").is_file(), "Release has no uv.lock")
+    updater = project / "scripts/update"
+    require(updater.is_file(), "Release has no updater")
+    updater.chmod(0o700)
+    return project
+
+
+def smoke(project):
+    executable = project / ".venv/bin" / NAME
+    run(executable, "--self-test", cwd=project, timeout=30)
+    messages = [
+        {
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "release-check", "version": "1"},
+            },
+        },
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list", "params": {}},
+    ]
+    payload = "".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages)
+    output = run(executable, stdin=payload, cwd=project, timeout=30)
+    responses = [json.loads(line) for line in output.splitlines() if line.strip()]
+    results = {r.get("id"): r.get("result", {}) for r in responses}
+    tools = results.get(2, {}).get("tools", [])
+    require(
+        results.get(1, {}).get("protocolVersion") and tools and all(t.get("name") for t in tools),
+        "MCP initialize/tools/list probe failed",
+    )
+
+
+def upstream():
+    rows = json.loads(run("mcpproxy", "upstream", "list", "-o", "json", timeout=15))
+    require(isinstance(rows, list), "Unexpected MCPProxy status format")
+    return next((r for r in rows if r.get("name") == UPSTREAM), None)
+
+
+def restart():
+    run("mcpproxy", "upstream", "restart", UPSTREAM, timeout=60)
+    deadline = time.monotonic() + 60
+    while True:
+        item = upstream()
+        if (
+            item
+            and item.get("connected") is True
+            and item.get("quarantined") is False
+            and item.get("tool_count", 0) > 0
+        ):
+            return
+        require(time.monotonic() < deadline, f"Upstream {UPSTREAM} failed its readiness check")
+        time.sleep(2)
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        pending = Path(folder) / "new"
+        pending.write_bytes(content)
+        pending.replace(path)
+
+
+def link(path, target):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        pending = Path(folder) / "new"
+        pending.symlink_to(target)
+        pending.replace(path)
+
+
+def active():
+    if not CURRENT.is_symlink():
+        require(not CURRENT.exists(), "Refusing to replace unmanaged current path")
+        return None
+    project = CURRENT.resolve(strict=True)
+    require(project.parent == RELEASES.resolve(), "Unexpected current target")
+    version(project.name)
+    return project.name
+
+
+def activate(tag, old, registered):
+    project = RELEASES / tag
+    targets = {
+        BIN / NAME: CURRENT / ".venv/bin" / NAME,
+        BIN / (NAME + "-update"): CURRENT / "scripts/update",
+    }
+    for path, target in targets.items():
+        if path.is_symlink() or path.exists():
+            require(
+                path.is_symlink() and path.readlink() == target, f"Unmanaged launcher at {path}"
+            )
+    previous = None
+    copy_script = UPSTREAM == "incident-brief"
+    if copy_script:
+        require(not JS.is_symlink(), f"Refusing to overwrite symlink at {JS}")
+        if JS.exists():
+            previous = JS.read_bytes()
+    created = []
+    try:
+        for path, target in targets.items():
+            if not path.is_symlink():
+                link(path, target)
+                created.append(path)
+        if copy_script:
+            write(JS, (project / "src/mcp_incident_brief/incident-brief.js").read_bytes())
+        link(CURRENT, project)
+        if registered:
+            restart()
+    except BaseException:
+        print("Activation failed. Restoring the previous installation.", file=sys.stderr)
+        if old:
+            link(CURRENT, RELEASES / old)
+        else:
+            CURRENT.unlink(missing_ok=True)
+        if copy_script:
+            if previous is None:
+                JS.unlink(missing_ok=True)
+            else:
+                write(JS, previous)
+        for path in created:
+            path.unlink(missing_ok=True)
+        if old and registered:
+            restart()
+        raise
+
+
+def timer():
+    unit = NAME + "-update"
+    service = f"""[Unit]
+Description=Verify and update {NAME}
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/{unit}
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=20min
+UMask=0077
+"""
+    schedule = f"""[Unit]
+Description=Check for {NAME} releases every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+"""
+    write(UNITS / (unit + ".service"), service.encode())
+    write(UNITS / (unit + ".timer"), schedule.encode())
+    run("systemctl", "--user", "daemon-reload")
+    run("systemctl", "--user", "enable", "--now", unit + ".timer")
+    print(f"Enabled {unit}.timer")
+
+
+def install(rollback):
+    old = active()
+    history = ROOT / "history.json"
+    state = json.loads(history.read_text()) if history.exists() else {}
+    previous = state.get("previous", [])
+    held = state.get("retired", [])
+    for item in previous + held:
+        version(item)
+    if rollback:
+        require(old and previous, "No previous installation to restore")
+        tag = previous[0]
+        previous = previous[1:]
+        state["hold"] = state.get("hold") or old
+        held.insert(0, old)
+    else:
+        tag = latest()
+        if old and (
+            version(tag) <= version(old)
+            or (state.get("hold") and version(tag) <= version(state["hold"]))
+        ):
+            print(f"{NAME} remains at {old}. Latest {tag} is installed, older or held.")
+            return
+        if old:
+            previous.insert(0, old)
+        state.pop("hold", None)
+    registered = upstream() is not None
+    require(registered or not old, f"Missing existing upstream {UPSTREAM}")
+    target = RELEASES / tag
+    if rollback:
+        require(target.is_dir() and not target.is_symlink(), "Previous release is unavailable")
+        smoke(target)
+        activate(tag, old, registered)
+    else:
+        require(
+            not target.exists() and not target.is_symlink(), f"Release directory exists: {target}"
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            stage = Path(folder)
+            print(f"Verifying {REPO} {tag}", flush=True)
+            extract(verify(tag, stage), stage, tag).rename(target)
+        # The venv contains absolute paths. Prepare it in its final directory before switching.
+        try:
+            run("uv", "sync", "--locked", "--no-dev", "--python", "3.12", cwd=target, timeout=420)
+            smoke(target)
+            activate(tag, old, registered)
+        except BaseException:
+            if active() != tag:
+                shutil.rmtree(target)
+            raise
+    state["previous"] = previous[:2]
+    state["retired"] = held[: 2 - len(state["previous"])]
+    write(history, json.dumps(state).encode())
+    for item in previous + held:
+        if item not in {tag, *state["previous"], *state["retired"]}:
+            obsolete = RELEASES / item
+            if obsolete.is_dir() and not obsolete.is_symlink():
+                shutil.rmtree(obsolete)
+    print(f"Active {NAME} {tag}")
+    if not registered:
+        print(f"Bootstrap complete. Register the {UPSTREAM} upstream with {BIN / NAME}.")
+
+
+def main():
+    require(sys.version_info >= (3, 12), "Python 3.12 or newer is required")
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--rollback", action="store_true", help="Return to the previous verified release"
+    )
+    mode.add_argument("--install-timer", action="store_true", help="Install and schedule updates")
+    args = parser.parse_args()
+    os.umask(0o077)
+    os.environ["PATH"] = str(BIN) + os.pathsep + os.environ.get("PATH", os.defpath)
+    for var in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "PYTHONPATH", "PYTHONHOME"):
+        os.environ.pop(var, None)
+    RELEASES.mkdir(parents=True, exist_ok=True)
+    with (ROOT / ".update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        install(args.rollback)
+        if args.install_timer:
+            timer()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        tarfile.TarError,
+        subprocess.TimeoutExpired,
+    ) as error:
+        sys.exit(f"{NAME}: {error}")

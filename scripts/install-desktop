@@ -10,9 +10,19 @@ if [ ! -x "$HOME/.local/bin/mcp-nemo" ]; then
     exit 1
 fi
 mkdir -p -- "$destination"
+managed="$HOME/.local/share/mcp-nemo/current/desktop/mcp_nemo_menu.py"
+if [ -L "$file" ] && [ "$(readlink "$file")" = "$managed" ] && [ "$managed" -ef "$source_file" ]; then
+    echo 'Nemo extension already follows the active release'
+    exit 0
+fi
 if [ -L "$file" ]; then
     echo "Refusing to replace a symbolic link at $file" >&2
     exit 1
+fi
+if [ ! -e "$file" ] && [ "$managed" -ef "$source_file" ]; then
+    ln -s "$managed" "$file"
+    echo 'Linked Nemo extension to the active release. It loads at the next Nemo start.'
+    exit 0
 fi
 if [ -f "$file" ] && cmp -s -- "$source_file" "$file"; then
     echo 'Nemo extension already current'
